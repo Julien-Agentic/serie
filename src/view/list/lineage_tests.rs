@@ -34,13 +34,8 @@ fn with_view(f: impl FnOnce(&mut ListView<'_>)) {
             ..Commit::default()
         })
         .collect();
-    let mut parents_map = FxHashMap::default();
     let mut children_map = FxHashMap::<CommitHash, Vec<CommitHash>>::default();
     for commit in &commits {
-        parents_map.insert(
-            commit.commit_hash.clone(),
-            commit.parent_commit_hashes.clone(),
-        );
         for parent in &commit.parent_commit_hashes {
             children_map
                 .entry(parent.clone())
@@ -65,7 +60,6 @@ fn with_view(f: impl FnOnce(&mut ListView<'_>)) {
             .into_iter()
             .map(|commit| (commit.commit_hash.clone(), commit))
             .collect(),
-        parents_map,
         children_map,
         refs,
         Head::None,
@@ -92,11 +86,11 @@ fn with_view(f: impl FnOnce(&mut ListView<'_>)) {
         images,
         8,
         repository.head(),
-        FxHashMap::default(),
         SearchOptions::default(),
         0,
     );
     let ctx = Rc::new(AppContext {
+        repository_path: PathBuf::from("."),
         keybind: KeyBind::new(None),
         core_config: CoreConfig::default(),
         ui_config: UiConfig::default(),

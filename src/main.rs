@@ -19,7 +19,7 @@ mod mailmap_tests;
 #[cfg(test)]
 mod test_support;
 
-use std::{path::Path, rc::Rc};
+use std::{path::PathBuf, rc::Rc};
 
 use clap::{Parser, ValueEnum};
 use serde::Deserialize;
@@ -33,6 +33,10 @@ use crate::{
 #[derive(Parser)]
 #[command(version)]
 struct Args {
+    /// Directory to open
+    #[arg(short = 'C', long, value_name = "PATH", default_value = ".")]
+    repo: PathBuf,
+
     /// Maximum number of commits to render
     #[arg(short = 'n', long, value_name = "NUMBER")]
     max_count: Option<usize>,
@@ -189,7 +193,8 @@ fn main() -> Result<()> {
 
     let graph_color_set = color::GraphColorSet::new(&graph_config.color);
 
-    let ctx = Rc::new(app::AppContext {
+    let mut ctx = Rc::new(app::AppContext {
+        repository_path: args.repo,
         keybind,
         core_config,
         ui_config,
@@ -204,14 +209,14 @@ fn main() -> Result<()> {
     // the graph column width chosen while running; it outlives refreshes
     let mut chosen_graph_width: Option<graph::GraphWidth> = None;
     // the number of graph lanes chosen in an earlier run
-    let saved_graph_lanes = git::saved_graph_lanes(Path::new("."));
+    let saved_graph_lanes = git::saved_graph_lanes(&ctx.repository_path);
     let mut terminal = None;
     let mut pending_repository = None;
 
     let ret: Result<()> = (|| loop {
         let repository = match pending_repository.take() {
             Some(repository) => repository,
-            None => git::Repository::load(&std::env::current_dir()?, order, max_count, mailmap)?,
+            None => git::Repository::load(&ctx.repository_path, order, max_count, mailmap)?,
         };
 
         let graph = graph::calc_graph(&repository, primary_branch.as_deref());
@@ -262,21 +267,25 @@ fn main() -> Result<()> {
                 app.warn_notification(warning);
             }
 
-            match app.run(terminal.as_mut().unwrap(), refresh_view_context)? {
+            let result = app.run(terminal.as_mut().unwrap(), refresh_view_context)?;
+            drop(app);
+            match result {
                 Ret::Quit => {
                     return Ok(());
                 }
                 Ret::OpenWorktree { path, context } => {
-                    // Validate before changing cwd. On failure the old graph and panel survive.
+                    // Validate before changing the active path. On failure the old graph and panel survive.
                     let result: Result<git::Repository> = (|| {
                         let repository = git::Repository::load(&path, order, max_count, mailmap)?;
                         let graph = graph::calc_graph(&repository, primary_branch.as_deref());
                         check::fit_graph_width(&graph, graph_width)?;
-                        std::env::set_current_dir(&path)?;
                         Ok(repository)
                     })();
                     match result {
                         Ok(repository) => {
+                            Rc::get_mut(&mut ctx)
+                                .expect("app context is no longer shared")
+                                .repository_path = path.clone();
                             pending_repository = Some(repository);
                             refresh_view_context = None;
                             initial_selection = app::InitialSelection::Head;
@@ -296,7 +305,8 @@ fn main() -> Result<()> {
                     match request.graph_width {
                         Some(width) => {
                             chosen_graph_width = Some(width);
-                            let saved = git::save_graph_lanes(Path::new("."), width.max_lanes);
+                            let saved =
+                                git::save_graph_lanes(&ctx.repository_path, width.max_lanes);
                             if let Err(err) = saved {
                                 refresh_warning = Some(format!("Graph width not saved: {err}"));
                             }

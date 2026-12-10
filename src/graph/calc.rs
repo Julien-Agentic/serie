@@ -108,8 +108,9 @@ fn primary_branch_spine<'a>(
 
     while let Some(hash) = current {
         spine.insert(hash);
-        let parents = repository.parents_hash(hash);
-        current = parents.first().copied();
+        current = repository
+            .commit(hash)
+            .and_then(|commit| commit.parent_commit_hashes.first());
     }
 
     (spine, None)
@@ -126,16 +127,21 @@ fn calc_commit_positions<'a>(
     let (primary_spine, warning) = primary_branch_spine(commits, repository, primary_branch);
     let has_visible_primary = !primary_spine.is_empty();
     let min_col = if has_visible_primary { 1 } else { 0 };
+    let mut first_parent_children = Vec::new();
 
     for (pos_y, commit) in commits.iter().enumerate() {
         let is_primary = primary_spine.contains(&commit.commit_hash);
-        let filtered_children_hash = filtered_children_hash(commit, repository);
-        if filtered_children_hash.is_empty() {
-            let merge_child_pos_y = repository
-                .children_hash(&commit.commit_hash)
-                .into_iter()
-                .map(|hash| commit_pos_map[hash].1)
-                .min();
+        let children = repository.children_hash(&commit.commit_hash);
+        first_parent_children.clear();
+        first_parent_children.extend(children.iter().filter(|child_hash| {
+            repository
+                .commit(child_hash)
+                .and_then(|child| child.parent_commit_hashes.first())
+                == Some(&commit.commit_hash)
+        }));
+
+        if first_parent_children.is_empty() {
+            let merge_child_pos_y = children.iter().map(|hash| commit_pos_map[hash].1).min();
 
             let pos_x = if is_primary {
                 // For a primary spine commit with no first-parent children (i.e. tip of primary branch),
@@ -167,7 +173,7 @@ fn calc_commit_positions<'a>(
             occupy_line(&mut line_last_occupied_pos_y, pos_x, pos_y);
         } else {
             let mut pos_x =
-                update_commit_line(commit, &mut commit_line_state, &filtered_children_hash);
+                update_commit_line(commit, &mut commit_line_state, &first_parent_children);
 
             // If this is a primary spine commit and update_commit_line placed it in a column > 0
             // (e.g. because first-parent children were on non-zero columns), properly relocate
@@ -183,7 +189,7 @@ fn calc_commit_positions<'a>(
             }
 
             commit_pos_map.insert(&commit.commit_hash, (pos_x, pos_y));
-            for child_hash in filtered_children_hash {
+            for &child_hash in &first_parent_children {
                 let child_pos_x = commit_pos_map[child_hash].0;
                 occupy_line(&mut line_last_occupied_pos_y, child_pos_x, pos_y);
             }
@@ -191,20 +197,6 @@ fn calc_commit_positions<'a>(
     }
 
     (commit_pos_map, warning)
-}
-
-fn filtered_children_hash<'a>(
-    commit: &'a Commit,
-    repository: &'a Repository,
-) -> Vec<&'a CommitHash> {
-    repository
-        .children_hash(&commit.commit_hash)
-        .into_iter()
-        .filter(|child_hash| {
-            let child_parents_hash = repository.parents_hash(child_hash);
-            !child_parents_hash.is_empty() && *child_parents_hash[0] == commit.commit_hash
-        })
-        .collect()
 }
 
 fn get_first_vacant_line(
@@ -302,91 +294,26 @@ fn calc_edges(
     let mut max_pos_x = 0;
     let mut edges: Vec<Vec<WrappedEdge>> = vec![vec![]; commits.len()];
 
+    // Draw first-parent lines before selecting columns for merge edges.
     for commit in commits {
         let (pos_x, pos_y) = commit_pos_map[&commit.commit_hash];
         let hash = &commit.commit_hash;
 
         for child_hash in repository.children_hash(hash) {
-            let (child_pos_x, child_pos_y) = commit_pos_map[child_hash];
-
-            if pos_x == child_pos_x {
-                // commit
-                edges[pos_y].push(WrappedEdge::new(EdgeType::Up, pos_x, pos_x, hash));
-                for y in ((child_pos_y + 1)..pos_y).rev() {
-                    edges[y].push(WrappedEdge::new(EdgeType::Vertical, pos_x, pos_x, hash));
-                }
-                edges[child_pos_y].push(WrappedEdge::new(EdgeType::Down, pos_x, pos_x, hash));
-            } else {
-                let child_first_parent_hash = &commits[child_pos_y].parent_commit_hashes[0];
-                if *child_first_parent_hash == *hash {
-                    // branch
-                    if pos_x < child_pos_x {
-                        edges[pos_y].push(WrappedEdge::new(
-                            EdgeType::Right,
-                            pos_x,
-                            child_pos_x,
-                            hash,
-                        ));
-                        for x in (pos_x + 1)..child_pos_x {
-                            edges[pos_y].push(WrappedEdge::new(
-                                EdgeType::Horizontal,
-                                x,
-                                child_pos_x,
-                                hash,
-                            ));
-                        }
-                        edges[pos_y].push(WrappedEdge::new(
-                            EdgeType::RightBottom,
-                            child_pos_x,
-                            child_pos_x,
-                            hash,
-                        ));
-                    } else {
-                        edges[pos_y].push(WrappedEdge::new(
-                            EdgeType::Left,
-                            pos_x,
-                            child_pos_x,
-                            hash,
-                        ));
-                        for x in (child_pos_x + 1)..pos_x {
-                            edges[pos_y].push(WrappedEdge::new(
-                                EdgeType::Horizontal,
-                                x,
-                                child_pos_x,
-                                hash,
-                            ));
-                        }
-                        edges[pos_y].push(WrappedEdge::new(
-                            EdgeType::LeftBottom,
-                            child_pos_x,
-                            child_pos_x,
-                            hash,
-                        ));
-                    }
-                    for y in ((child_pos_y + 1)..pos_y).rev() {
-                        edges[y].push(WrappedEdge::new(
-                            EdgeType::Vertical,
-                            child_pos_x,
-                            child_pos_x,
-                            hash,
-                        ));
-                    }
-                    edges[child_pos_y].push(WrappedEdge::new(
-                        EdgeType::Down,
-                        child_pos_x,
-                        child_pos_x,
-                        hash,
-                    ));
-                } else {
-                    // merge
-                    // skip
-                }
+            let child_pos = commit_pos_map[child_hash];
+            if commits[child_pos.1].parent_commit_hashes[0] == *hash {
+                draw_connection(
+                    &mut edges,
+                    (pos_x, pos_y),
+                    child_pos,
+                    child_pos.0,
+                    child_pos.0,
+                    hash,
+                );
             }
         }
 
-        if max_pos_x < pos_x {
-            max_pos_x = pos_x;
-        }
+        max_pos_x = max_pos_x.max(pos_x);
 
         // draw down edge if has parent but parent not in the graph (when max_count is set)
         if !commit.parent_commit_hashes.is_empty()
@@ -399,6 +326,7 @@ fn calc_edges(
         }
     }
 
+    // Check every merge edge for overlaps, including edges whose endpoints share a column.
     for commit in commits {
         let (pos_x, pos_y) = commit_pos_map[&commit.commit_hash];
         let hash = &commit.commit_hash;
@@ -406,166 +334,56 @@ fn calc_edges(
         for child_hash in repository.children_hash(hash) {
             let (child_pos_x, child_pos_y) = commit_pos_map[child_hash];
 
-            if pos_x == child_pos_x {
-                // commit
-                // skip
-            } else {
-                let child_first_parent_hash = &commits[child_pos_y].parent_commit_hashes[0];
-                if *child_first_parent_hash == *hash {
-                    // branch
-                    // skip
-                } else {
-                    // merge
-                    let mut overlap = false;
-                    let mut new_pos_x = pos_x;
+            if commits[child_pos_y].parent_commit_hashes[0] == *hash {
+                continue;
+            }
 
-                    let mut skip_judge_overlap = true;
-                    for y in (child_pos_y + 1)..pos_y {
-                        let processing_commit_pos_x =
-                            commit_pos_map.get(&commits[y].commit_hash).unwrap().0;
-                        if processing_commit_pos_x == new_pos_x {
-                            skip_judge_overlap = false;
-                            break;
+            let mut occupied_columns = vec![false; max_pos_x + 2];
+            for commit in &commits[(child_pos_y + 1)..pos_y] {
+                occupied_columns[commit_pos_map[&commit.commit_hash].0] = true;
+            }
+            // At the endpoints, only vertical segments facing the interval overlap.
+            for (y, row_edges) in (child_pos_y..=pos_y).zip(&edges[child_pos_y..=pos_y]) {
+                for edge in row_edges {
+                    let overlaps = match edge.edge.edge_type {
+                        EdgeType::Vertical => true,
+                        EdgeType::Up | EdgeType::LeftBottom | EdgeType::RightBottom => {
+                            y > child_pos_y
                         }
-                        if edges[y]
-                            .iter()
-                            .filter(|e| e.edge.pos_x == pos_x)
-                            .filter(|e| matches!(e.edge.edge_type, EdgeType::Vertical))
-                            .any(|e| e.edge_parent_hash != hash)
-                        {
-                            skip_judge_overlap = false;
-                            break;
-                        }
-                    }
-
-                    if !skip_judge_overlap {
-                        for y in (child_pos_y + 1)..pos_y {
-                            let processing_commit_pos_x =
-                                commit_pos_map.get(&commits[y].commit_hash).unwrap().0;
-                            if processing_commit_pos_x == new_pos_x {
-                                overlap = true;
-                                if new_pos_x < processing_commit_pos_x + 1 {
-                                    new_pos_x = processing_commit_pos_x + 1;
-                                }
-                            }
-                            for edge in &edges[y] {
-                                if edge.edge.pos_x >= new_pos_x
-                                    && edge.edge_parent_hash != hash
-                                    && matches!(edge.edge.edge_type, EdgeType::Vertical)
-                                {
-                                    overlap = true;
-                                    if new_pos_x < edge.edge.pos_x + 1 {
-                                        new_pos_x = edge.edge.pos_x + 1;
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if overlap {
-                        // detour
-                        edges[pos_y].push(WrappedEdge::new(EdgeType::Right, pos_x, pos_x, hash));
-                        for x in (pos_x + 1)..new_pos_x {
-                            edges[pos_y].push(WrappedEdge::new(
-                                EdgeType::Horizontal,
-                                x,
-                                pos_x,
-                                hash,
-                            ));
-                        }
-                        edges[pos_y].push(WrappedEdge::new(
-                            EdgeType::RightBottom,
-                            new_pos_x,
-                            pos_x,
-                            hash,
-                        ));
-                        for y in ((child_pos_y + 1)..pos_y).rev() {
-                            edges[y].push(WrappedEdge::new(
-                                EdgeType::Vertical,
-                                new_pos_x,
-                                pos_x,
-                                hash,
-                            ));
-                        }
-                        edges[child_pos_y].push(WrappedEdge::new(
-                            EdgeType::RightTop,
-                            new_pos_x,
-                            pos_x,
-                            hash,
-                        ));
-                        for x in (child_pos_x + 1)..new_pos_x {
-                            edges[child_pos_y].push(WrappedEdge::new(
-                                EdgeType::Horizontal,
-                                x,
-                                pos_x,
-                                hash,
-                            ));
-                        }
-                        edges[child_pos_y].push(WrappedEdge::new(
-                            EdgeType::Right,
-                            child_pos_x,
-                            pos_x,
-                            hash,
-                        ));
-
-                        if max_pos_x < new_pos_x {
-                            max_pos_x = new_pos_x;
-                        }
-                    } else {
-                        edges[pos_y].push(WrappedEdge::new(EdgeType::Up, pos_x, pos_x, hash));
-                        for y in ((child_pos_y + 1)..pos_y).rev() {
-                            edges[y].push(WrappedEdge::new(EdgeType::Vertical, pos_x, pos_x, hash));
-                        }
-                        if pos_x < child_pos_x {
-                            edges[child_pos_y].push(WrappedEdge::new(
-                                EdgeType::LeftTop,
-                                pos_x,
-                                pos_x,
-                                hash,
-                            ));
-                            for x in (pos_x + 1)..child_pos_x {
-                                edges[child_pos_y].push(WrappedEdge::new(
-                                    EdgeType::Horizontal,
-                                    x,
-                                    pos_x,
-                                    hash,
-                                ));
-                            }
-                            edges[child_pos_y].push(WrappedEdge::new(
-                                EdgeType::Left,
-                                child_pos_x,
-                                pos_x,
-                                hash,
-                            ));
-                        } else {
-                            edges[child_pos_y].push(WrappedEdge::new(
-                                EdgeType::RightTop,
-                                pos_x,
-                                pos_x,
-                                hash,
-                            ));
-                            for x in (child_pos_x + 1)..pos_x {
-                                edges[child_pos_y].push(WrappedEdge::new(
-                                    EdgeType::Horizontal,
-                                    x,
-                                    pos_x,
-                                    hash,
-                                ));
-                            }
-                            edges[child_pos_y].push(WrappedEdge::new(
-                                EdgeType::Right,
-                                child_pos_x,
-                                pos_x,
-                                hash,
-                            ));
-                        }
+                        EdgeType::Down | EdgeType::LeftTop | EdgeType::RightTop => y < pos_y,
+                        _ => false,
+                    };
+                    if edge.edge_parent_hash != hash && overlaps {
+                        occupied_columns[edge.edge.pos_x] = true;
                     }
                 }
             }
-        }
 
-        if max_pos_x < pos_x {
-            max_pos_x = pos_x;
+            let line_pos_x = if occupied_columns[pos_x] {
+                // Prefer an existing column, then the shortest connection on either side.
+                (0..occupied_columns.len())
+                    .filter(|&x| !occupied_columns[x])
+                    .min_by_key(|&x| {
+                        (
+                            x > max_pos_x,
+                            x.abs_diff(pos_x) + x.abs_diff(child_pos_x),
+                            x,
+                        )
+                    })
+                    .unwrap()
+            } else {
+                pos_x
+            };
+
+            draw_connection(
+                &mut edges,
+                (pos_x, pos_y),
+                (child_pos_x, child_pos_y),
+                line_pos_x,
+                pos_x,
+                hash,
+            );
+            max_pos_x = max_pos_x.max(line_pos_x);
         }
     }
 
@@ -580,4 +398,59 @@ fn calc_edges(
         .collect();
 
     (edges, max_pos_x)
+}
+
+fn draw_connection<'a>(
+    edges: &mut [Vec<WrappedEdge<'a>>],
+    (parent_x, parent_y): (usize, usize),
+    (child_x, child_y): (usize, usize),
+    line_x: usize,
+    color_x: usize,
+    parent_hash: &'a CommitHash,
+) {
+    for (y, x, straight, left_corner, right_corner) in [
+        (
+            parent_y,
+            parent_x,
+            EdgeType::Up,
+            EdgeType::LeftBottom,
+            EdgeType::RightBottom,
+        ),
+        (
+            child_y,
+            child_x,
+            EdgeType::Down,
+            EdgeType::LeftTop,
+            EdgeType::RightTop,
+        ),
+    ] {
+        if line_x == x {
+            edges[y].push(WrappedEdge::new(straight, x, color_x, parent_hash));
+            continue;
+        }
+        let (side, corner) = if line_x < x {
+            (EdgeType::Left, left_corner)
+        } else {
+            (EdgeType::Right, right_corner)
+        };
+        edges[y].push(WrappedEdge::new(side, x, color_x, parent_hash));
+        for x in (x.min(line_x) + 1)..x.max(line_x) {
+            edges[y].push(WrappedEdge::new(
+                EdgeType::Horizontal,
+                x,
+                color_x,
+                parent_hash,
+            ));
+        }
+        edges[y].push(WrappedEdge::new(corner, line_x, color_x, parent_hash));
+    }
+
+    for row_edges in &mut edges[(child_y + 1)..parent_y] {
+        row_edges.push(WrappedEdge::new(
+            EdgeType::Vertical,
+            line_x,
+            color_x,
+            parent_hash,
+        ));
+    }
 }

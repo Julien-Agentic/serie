@@ -5,7 +5,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-use chrono::{DateTime, FixedOffset};
+use jiff::{fmt::temporal::Pieces, tz::TimeZone, ZonedDateTime};
 use rustc_hash::FxHashMap;
 
 use crate::Result;
@@ -34,10 +34,10 @@ pub struct Commit {
     pub commit_hash: CommitHash,
     pub author_name: String,
     pub author_email: String,
-    pub author_date: DateTime<FixedOffset>,
+    pub author_date: ZonedDateTime,
     pub committer_name: String,
     pub committer_email: String,
-    pub committer_date: DateTime<FixedOffset>,
+    pub committer_date: ZonedDateTime,
     pub subject: String,
     pub body: String,
     pub parent_commit_hashes: Vec<CommitHash>,
@@ -64,7 +64,26 @@ pub enum Ref {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RefKind {
+    Branch,
+    RemoteBranch,
+    Tag,
+    Stash,
+}
+
+pub type RefKey<'a> = (RefKind, &'a str);
+
 impl Ref {
+    pub fn kind(&self) -> RefKind {
+        match self {
+            Ref::Branch { .. } => RefKind::Branch,
+            Ref::RemoteBranch { .. } => RefKind::RemoteBranch,
+            Ref::Tag { .. } => RefKind::Tag,
+            Ref::Stash { .. } => RefKind::Stash,
+        }
+    }
+
     pub fn name(&self) -> &str {
         match self {
             Ref::Tag { name, .. } => name,
@@ -98,7 +117,7 @@ pub enum SortCommit {
 }
 
 type CommitMap = FxHashMap<CommitHash, Commit>;
-type CommitsMap = FxHashMap<CommitHash, Vec<CommitHash>>;
+type ChildrenMap = FxHashMap<CommitHash, Vec<CommitHash>>;
 
 type RefMap = FxHashMap<CommitHash, Vec<Ref>>;
 
@@ -107,8 +126,7 @@ pub struct Repository {
     path: PathBuf,
     commit_map: CommitMap,
 
-    parents_map: CommitsMap,
-    children_map: CommitsMap,
+    children_map: ChildrenMap,
 
     ref_map: RefMap,
     head: Head,
@@ -139,7 +157,7 @@ impl Repository {
         let commits = merge_stashes_to_commits(commits, stashes);
         let commit_hashes = commits.iter().map(|c| c.commit_hash.clone()).collect();
 
-        let (parents_map, children_map) = build_commits_maps(&commits);
+        let children_map = build_children_map(&commits);
         let commit_map = to_commit_map(commits);
 
         let stash_ref_map = load_stashes_as_refs(path);
@@ -150,7 +168,6 @@ impl Repository {
         let mut repository = Self::new(
             path.to_path_buf(),
             commit_map,
-            parents_map,
             children_map,
             ref_map,
             head,
@@ -163,8 +180,7 @@ impl Repository {
     pub fn new(
         path: PathBuf,
         commit_map: CommitMap,
-        parents_map: CommitsMap,
-        children_map: CommitsMap,
+        children_map: ChildrenMap,
         ref_map: RefMap,
         head: Head,
         commit_hashes: Vec<CommitHash>,
@@ -172,7 +188,6 @@ impl Repository {
         Self {
             path,
             commit_map,
-            parents_map,
             children_map,
             ref_map,
             head,
@@ -398,17 +413,10 @@ impl Repository {
             .collect()
     }
 
-    pub fn parents_hash(&self, commit_hash: &CommitHash) -> Vec<&CommitHash> {
-        self.parents_map
-            .get(commit_hash)
-            .map(|hs| hs.iter().collect::<Vec<&CommitHash>>())
-            .unwrap_or_default()
-    }
-
-    pub fn children_hash(&self, commit_hash: &CommitHash) -> Vec<&CommitHash> {
+    pub fn children_hash(&self, commit_hash: &CommitHash) -> &[CommitHash] {
         self.children_map
             .get(commit_hash)
-            .map(|hs| hs.iter().collect::<Vec<&CommitHash>>())
+            .map(Vec::as_slice)
             .unwrap_or_default()
     }
 
@@ -732,29 +740,29 @@ fn git_error_message(stderr: &str, args: &[&str]) -> String {
 }
 
 fn check_git_repository(path: &Path) -> Result<()> {
-    if !is_inside_work_tree(path) && !is_bare_repository(path) {
-        let msg = "not a git repository (or any of the parent directories)";
-        return Err(msg.into());
+    let output = Command::new("git")
+        .args(["rev-parse", "--is-inside-work-tree", "--is-bare-repository"])
+        .current_dir(path)
+        .output()
+        .map_err(|err| format!("failed to run git in {}: {err}", path.display()))?;
+
+    // On success, rev-parse prints one `true` or `false` line per flag.
+    // Either `true` is enough since we accept work tree and bare repository paths.
+    // https://github.com/git/git/blob/v2.54.0/builtin/rev-parse.c#L1070-L1079
+    if output.status.success()
+        && output
+            .stdout
+            .split(|&byte| byte == b'\n')
+            .any(|line| line == b"true")
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "not a git repository (or any of the parent directories): {}",
+            path.display()
+        )
+        .into())
     }
-    Ok(())
-}
-
-fn is_inside_work_tree(path: &Path) -> bool {
-    let output = Command::new("git")
-        .arg("rev-parse")
-        .arg("--is-inside-work-tree")
-        .current_dir(path)
-        .output();
-    output.is_ok_and(|output| output.status.success() && output.stdout == b"true\n")
-}
-
-fn is_bare_repository(path: &Path) -> bool {
-    let output = Command::new("git")
-        .arg("rev-parse")
-        .arg("--is-bare-repository")
-        .current_dir(path)
-        .output();
-    output.is_ok_and(|output| output.status.success() && output.stdout == b"true\n")
 }
 
 fn load_all_commits(
@@ -897,8 +905,14 @@ fn load_commits_format(mailmap: bool) -> String {
     format.join("%x1f") // use Unit Separator as a delimiter
 }
 
-fn parse_iso_date(s: &str) -> DateTime<FixedOffset> {
-    DateTime::parse_from_rfc3339(s).unwrap()
+fn parse_iso_date(s: &str) -> ZonedDateTime {
+    let pieces = Pieces::parse(s).unwrap();
+    let offset = pieces.to_numeric_offset().unwrap();
+    pieces
+        .date()
+        .to_datetime(pieces.time().unwrap())
+        .to_zoned_datetime(TimeZone::fixed(offset))
+        .unwrap()
 }
 
 fn parse_parent_commit_hashes(s: &str) -> Vec<CommitHash> {
@@ -908,16 +922,11 @@ fn parse_parent_commit_hashes(s: &str) -> Vec<CommitHash> {
     s.split(' ').map(|s| s.into()).collect()
 }
 
-fn build_commits_maps(commits: &Vec<Commit>) -> (CommitsMap, CommitsMap) {
-    let mut parents_map: CommitsMap = FxHashMap::default();
-    let mut children_map: CommitsMap = FxHashMap::default();
+fn build_children_map(commits: &[Commit]) -> ChildrenMap {
+    let mut children_map = ChildrenMap::default();
     for commit in commits {
         let hash = &commit.commit_hash;
         for parent_hash in &commit.parent_commit_hashes {
-            parents_map
-                .entry(hash.clone())
-                .or_default()
-                .push(parent_hash.clone());
             children_map
                 .entry(parent_hash.clone())
                 .or_default()
@@ -925,7 +934,7 @@ fn build_commits_maps(commits: &Vec<Commit>) -> (CommitsMap, CommitsMap) {
         }
     }
 
-    (parents_map, children_map)
+    children_map
 }
 
 fn to_commit_map(commits: Vec<Commit>) -> CommitMap {
@@ -1206,10 +1215,45 @@ pub fn get_initial_commit_additions(path: &Path, commit_hash: &CommitHash) -> Ve
 mod tests {
     use std::fs;
 
+    use jiff::tz::TimeZone;
+    use rstest::rstest;
     use tempfile::TempDir;
 
     use super::*;
     use crate::test_support::git::GitRepository;
+
+    #[rstest]
+    #[case("2024-01-01T01:02:03Z", "2024-01-01T01:02:03Z", "+0000")]
+    #[case("2024-01-01T01:02:03+00:00", "2024-01-01T01:02:03Z", "+0000")]
+    #[case("2024-01-01T01:02:03+09:30", "2023-12-31T15:32:03Z", "+0930")]
+    #[case("2024-01-01T01:02:03-03:30", "2024-01-01T04:32:03Z", "-0330")]
+    fn test_parse_iso_date_preserves_offset(
+        #[case] input: &str,
+        #[case] timestamp: &str,
+        #[case] offset: &str,
+    ) {
+        let date = parse_iso_date(input);
+
+        assert_eq!(date.timestamp().to_string(), timestamp);
+        assert_eq!(date.strftime("%Y-%m-%d").to_string(), "2024-01-01");
+        assert_eq!(
+            date.strftime("%Y-%m-%d %H:%M:%S %z").to_string(),
+            format!("2024-01-01 01:02:03 {offset}")
+        );
+    }
+
+    #[rstest]
+    #[case("2024-03-10T06:59:59+00:00", "2024-03-10 01:59:59 -0500")]
+    #[case("2024-03-10T07:00:00+00:00", "2024-03-10 03:00:00 -0400")]
+    fn test_commit_date_conversion_respects_daylight_saving_time(
+        #[case] input: &str,
+        #[case] expected: &str,
+    ) {
+        let time_zone = TimeZone::posix("EST5EDT,M3.2.0,M11.1.0").unwrap();
+        let date = parse_iso_date(input).with_time_zone(time_zone);
+
+        assert_eq!(date.strftime("%Y-%m-%d %H:%M:%S %z").to_string(), expected);
+    }
 
     fn git(path: &Path, args: &[&str]) {
         let output = Command::new("git")

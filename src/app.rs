@@ -1,5 +1,6 @@
 use std::{
     io::{self, Write},
+    path::PathBuf,
     rc::Rc,
 };
 
@@ -15,7 +16,6 @@ use ratatui::{
     widgets::{Block, Borders, Padding, Paragraph},
     DefaultTerminal, Frame, Terminal,
 };
-use rustc_hash::FxHashMap;
 
 use crate::{
     color::{ColorTheme, GraphColorSet},
@@ -27,7 +27,7 @@ use crate::{
     },
     git::{
         BranchTarget, BranchesAtCommit, Commit, CommitHash, DeleteBranchError, FileChange, Head,
-        Ref, Repository,
+        Ref, RefKind, Repository,
     },
     graph::{GraphImageManager, GraphWidth},
     keybind::KeyBind,
@@ -111,6 +111,7 @@ enum PendingPrompt {
 
 #[derive(Debug)]
 pub struct AppContext {
+    pub repository_path: PathBuf,
     pub keybind: KeyBind,
     pub core_config: CoreConfig,
     pub ui_config: UiConfig,
@@ -158,16 +159,11 @@ impl<'a> App<'a> {
         ec: &'a EventController,
     ) -> Self {
         let graph = graph_image_manager.graph();
-        let mut ref_name_to_commit_index_map = FxHashMap::default();
         let commits = graph
             .commits
             .iter()
-            .enumerate()
-            .map(|(i, commit)| {
+            .map(|commit| {
                 let refs = repository.refs(&commit.commit_hash);
-                for r in &refs {
-                    ref_name_to_commit_index_map.insert(r.name(), i);
-                }
                 let (pos_x, _) = graph.commit_pos_map[&commit.commit_hash];
                 let graph_color = graph_color_set.get(pos_x).to_ratatui_color();
                 CommitInfo::new(commit, refs, graph_color)
@@ -182,7 +178,6 @@ impl<'a> App<'a> {
             graph_image_manager,
             graph_cell_width,
             head,
-            ref_name_to_commit_index_map,
             SearchOptions {
                 target: ctx.core_config.search.target,
                 ignore_case: ctx.core_config.search.ignore_case,
@@ -192,7 +187,7 @@ impl<'a> App<'a> {
         );
         if let InitialSelection::Head = initial_selection {
             match repository.head() {
-                Head::Branch { name } => commit_list_state.select_ref(name),
+                Head::Branch { name } => commit_list_state.select_ref((RefKind::Branch, name)),
                 Head::Detached { target } => commit_list_state.select_commit_hash(target),
                 Head::None => {}
             }
@@ -1470,6 +1465,7 @@ fn build_external_command_parameters<'a>(
         .saturating_sub(1); // minus the top border
     Ok(ExternalCommandParameters {
         command,
+        working_dir: &ctx.repository_path,
         target_hash,
         marked_hash: marked_commit_hash.map(CommitHash::as_str),
         parent_hashes,
@@ -1523,6 +1519,7 @@ mod tests {
             ImageProtocol::Iterm2,
         );
         let ctx = Rc::new(AppContext {
+            repository_path: dir.path().to_path_buf(),
             keybind: KeyBind::new(None),
             core_config: CoreConfig::default(),
             ui_config: UiConfig::default(),
